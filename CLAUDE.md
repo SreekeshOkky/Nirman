@@ -61,6 +61,11 @@ does; follow the existing pattern over your defaults.
 - Brand name or accent defaults: `src/lib/brand.js`, `vite.config.js`, `src/styles.css`.
 - New environment variable: `.env.example` (human only), `docker-compose.yml`, README.
 
+## Docs
+Update docs in the same change as the code, never as a follow-up:
+- `CLAUDE.md`: when the stack, commands, layout or conventions change, or a new sync point appears.
+- `README.md`, `AGENTS.md`, `SUPABASE.md` and `docs/`: when behaviour, setup or configuration they describe changes.
+
 ## Tests
 - Python tests live in `tests/`; copy `tests/test_supabase.py` (the `api` fixture runs the real API on a real test Supabase, rebuilt from the migrations once per run).
 - Test row-level security by calling Supabase directly with a user's token, as in the last test there.
