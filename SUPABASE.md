@@ -102,13 +102,13 @@ The initial migration creates the `receipts` bucket as private. Upload files usi
 {site_id}/{ledger_entry_id}/{uuid}-{filename}
 ```
 
-Use signed URLs for viewing. Do not make the bucket public. Storage policies should verify that the requesting user owns or belongs to the referenced site. A later migration can add these policies once receipt uploads are enabled in the API.
+Use signed URLs for viewing. Do not make the bucket public. Browser roles can only read receipts, and only for sites they belong to; uploads go through the API, which checks the file and links it to an entry.
 
 ## 7. RLS behavior
 
 The migration enables RLS on every application table.
 
-- Browser roles (`anon`, `authenticated`) can only read. Every change goes through FastAPI, which checks it and writes the audit log. New tables need the same: `revoke insert, update, delete, truncate on <table> from anon, authenticated;`
+- Browser roles (`anon`, `authenticated`) can only read, in both the app tables and the receipts bucket. Every change goes through FastAPI, which checks it and writes the audit log. New tables need the same: `revoke insert, update, delete, truncate on <table> from anon, authenticated;`
 - Builders can read sites they own; supervisors can read sites where they are members.
 - Audit logs are selectable only by the site owner.
 - Audit logs cannot be updated or deleted by normal users.

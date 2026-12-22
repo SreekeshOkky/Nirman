@@ -30,8 +30,8 @@ export default function LedgerPage({
   const [entries, setEntries] = useState([]);
   const [total, setTotal] = useState(0);
   const [pages, setPages] = useState(1);
-  const [listLoading, setListLoading] = useState(true);
-  const [loadingMore, setLoadingMore] = useState(false);
+  // What the list is waiting for: "list", "more" or nothing.
+  const [busy, setBusy] = useState("list");
   // Latest entries regardless of search, for the entry form's suggestions.
   const [recent, setRecent] = useState(null);
   const [categories, setCategories] = useState([]);
@@ -110,7 +110,7 @@ export default function LedgerPage({
     return () => {
       cancelled = true;
     };
-  }, [siteId, token]);
+  }, [siteId]);
   // Another site starts from a clean list.
   useEffect(() => {
     setRecent(null);
@@ -123,8 +123,13 @@ export default function LedgerPage({
     const timer = window.setTimeout(() => setSearch(query.trim()), 300);
     return () => window.clearTimeout(timer);
   }, [query]);
-  const fetchPage = (page) =>
-    api.ledger(
+  // What the list should show now. Refreshes read it from here because some
+  // start late (Undo), after the search or filter has changed.
+  const view = useRef();
+  view.current = { siteId, token, search, type, pages, total };
+  const fetchPage = (page) => {
+    const { siteId, token, search, type } = view.current;
+    return api.ledger(
       siteId,
       {
         page,
@@ -134,50 +139,71 @@ export default function LedgerPage({
       },
       token,
     );
+  };
   // Only the newest list request may update the screen.
   const listRequest = useRef(0);
-  const loadPages = async (count) => {
+  // Set while the rows on screen may be out of date.
+  const stale = useRef(false);
+  const loadPages = async (count, reason = "list") => {
     const request = ++listRequest.current;
-    const results = await Promise.all(
-      Array.from({ length: count }, (_, index) => fetchPage(index + 1)),
-    );
-    if (request !== listRequest.current) return;
-    setEntries(uniqueById(results.flatMap((result) => result.items)));
-    setTotal(results[0].total);
-    setPages(count);
-    if (!search && type === "all") setRecent(results[0].items);
+    const asked = view.current;
+    const unfiltered = !asked.search && asked.type === "all";
+    setBusy(reason);
+    try {
+      const results = await Promise.all(
+        Array.from({ length: count }, (_, index) => fetchPage(index + 1)),
+      );
+      const newest = request === listRequest.current;
+      // Good for suggestions even if a search has since replaced this request.
+      if (unfiltered && asked.siteId === view.current.siteId)
+        setRecent((current) =>
+          newest ? results[0].items : (current ?? results[0].items),
+        );
+      if (!newest) return;
+      const { total } = results[0];
+      stale.current = false;
+      setEntries(uniqueById(results.flatMap((result) => result.items)));
+      setTotal(total);
+      // Deleting entries can leave fewer pages than we asked for.
+      setPages(Math.min(count, Math.max(1, Math.ceil(total / PAGE_SIZE))));
+    } catch (error) {
+      if (asked.siteId === view.current.siteId)
+        setRecent((current) => current ?? []);
+      if (request === listRequest.current) throw error;
+    } finally {
+      if (request === listRequest.current) setBusy("");
+    }
   };
   useEffect(() => {
     if (!siteId) return;
-    let cancelled = false;
-    setListLoading(true);
-    loadPages(1)
-      .catch((error) => {
-        if (cancelled) return;
-        flash(error.message);
-        setRecent((current) => current ?? []);
-      })
-      .finally(() => {
-        if (!cancelled) setListLoading(false);
-      });
+    loadPages(1).catch((error) => flash(error.message));
     return () => {
-      cancelled = true;
       listRequest.current += 1;
     };
-  }, [siteId, token, search, type]);
+  }, [siteId, search, type]);
   async function loadMore() {
-    const request = ++listRequest.current;
-    setLoadingMore(true);
+    const next = pages + 1;
     try {
-      const result = await fetchPage(pages + 1);
-      if (request !== listRequest.current) return;
-      setEntries((current) => uniqueById([...current, ...result.items]));
-      setTotal(result.total);
-      setPages(pages + 1);
+      if (!stale.current) {
+        const request = ++listRequest.current;
+        setBusy("more");
+        try {
+          const result = await fetchPage(next);
+          if (request !== listRequest.current) return;
+          if (result.total === view.current.total) {
+            setEntries((current) => uniqueById([...current, ...result.items]));
+            setPages(next);
+            return;
+          }
+        } finally {
+          if (request === listRequest.current) setBusy("");
+        }
+      }
+      // Entries were added or removed meanwhile, which shifts the pages: load
+      // them all again so none is skipped.
+      await loadPages(next, "more");
     } catch (error) {
       flash(error.message);
-    } finally {
-      setLoadingMore(false);
     }
   }
   // If a screenshot was shared to the app, scan it once the site data is ready.
@@ -196,10 +222,20 @@ export default function LedgerPage({
     };
   }, [loading]);
   const filtering = Boolean(search) || type !== "all";
-  const refresh = async () => {
-    await loadPages(pages);
+  // Called once a change is saved. A failure here must not look like the save
+  // failed, so it is never thrown to the caller.
+  const refresh = async ({ quiet = false } = {}) => {
+    stale.current = true;
     outlet?.refreshSummary?.();
     refreshUpdates?.();
+    try {
+      await loadPages(view.current.pages);
+    } catch {
+      if (!quiet)
+        flash(
+          "Saved, but the list couldn’t update. Reload the page to see it.",
+        );
+    }
   };
   async function create(event, receiptFile, { again = false } = {}) {
     event.preventDefault();
@@ -251,7 +287,7 @@ export default function LedgerPage({
         ? `${saved}, but the receipt didn’t upload. Open the entry to add it.`
         : saved,
     );
-    refresh().catch((error) => flash(error.message));
+    refresh();
   }
   function closeEntry() {
     setShow(false);
@@ -316,10 +352,10 @@ export default function LedgerPage({
         payment_method: form.get("payment_method") || null,
       };
       await api.updateLedger(siteId, editing.id, payload, token);
-      await refresh();
       setShow(false);
       setEditing(null);
       flash("Entry updated");
+      refresh();
     } catch (error) {
       flash(error.message);
     } finally {
@@ -335,19 +371,22 @@ export default function LedgerPage({
     try {
       await api.deleteLedger(siteId, entry.id, token);
       setConfirmDelete(null);
-      await refresh();
+      setEntries((current) => current.filter((row) => row.id !== entry.id));
+      setTotal((current) => Math.max(0, current - 1));
       flash("Entry deleted", {
         label: "Undo",
         onClick: async () => {
           try {
             await api.restoreLedger(siteId, entry.id, token);
-            await refresh();
             flash("Entry restored");
+            refresh();
           } catch (error) {
             flash(error.message);
           }
         },
       });
+      // Quiet: the row is already gone, and a message would replace Undo.
+      refresh({ quiet: true });
     } catch (error) {
       flash(error.message);
     } finally {
@@ -430,7 +469,7 @@ export default function LedgerPage({
               onDelete={isBuilder ? remove : null}
             />
           ))}
-          {listLoading && !entries.length ? (
+          {busy && !entries.length ? (
             <div className="empty-state">Loading entries…</div>
           ) : !entries.length ? (
             <div className="empty-state">
@@ -449,9 +488,9 @@ export default function LedgerPage({
               type="button"
               className="secondary-button"
               onClick={loadMore}
-              disabled={loadingMore || listLoading}
+              disabled={Boolean(busy)}
             >
-              {loadingMore ? "Loading…" : "Load more"}
+              {busy === "more" ? "Loading…" : "Load more"}
             </button>
           </div>
         )}

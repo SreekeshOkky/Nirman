@@ -7,6 +7,7 @@ import time
 from typing import Annotated
 
 from fastapi import Depends, Header, HTTPException, status
+from postgrest.exceptions import APIError
 from supabase import Client, ClientOptions, create_client
 import httpx
 
@@ -79,23 +80,36 @@ def maybe_one(query) -> dict | None:
     return response.data if response else None
 
 
-# Supabase returns at most this many rows per request (max_rows in
-# supabase/config.toml, and the hosted default).
+def run_page(query):
+    """Run a `count="exact"` query limited by range(), or return None when the
+    range starts past the last row, which PostgREST reports as an error."""
+    try:
+        return query.execute()
+    except APIError as error:
+        if error.code == "PGRST103":
+            return None
+        raise
+
+
+# Rows to ask for at a time. Supabase may return fewer (its max_rows setting).
 PAGE_ROWS = 1000
 
 
 def fetch_all(build_query) -> list[dict]:
     """Every row of a query, however many there are.
 
-    A single request is silently cut off at PAGE_ROWS, which would make totals
-    wrong. `build_query` must return a fresh query each time (supabase-py's
-    range() appends to the query it is called on) with a stable order.
+    A single request is silently cut off at the server's max_rows, which would
+    make totals wrong. `build_query` must return a fresh query each time
+    (supabase-py's range() appends to the query it is called on), with
+    `count="exact"` so we know when to stop, and a stable order.
     """
     rows: list[dict] = []
     while True:
-        page = build_query().range(len(rows), len(rows) + PAGE_ROWS - 1).execute().data or []
-        rows.extend(page)
-        if len(page) < PAGE_ROWS:
+        page = run_page(build_query().range(len(rows), len(rows) + PAGE_ROWS - 1))
+        if page is None or not page.data:
+            return rows
+        rows.extend(page.data)
+        if page.count is not None and len(rows) >= page.count:
             return rows
 
 

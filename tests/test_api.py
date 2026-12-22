@@ -10,6 +10,7 @@ os.environ.setdefault("SUPABASE_SECRET_KEY", "secret")
 
 import pytest
 from fastapi.testclient import TestClient
+from postgrest.exceptions import APIError
 
 from api.config import get_settings
 from api.features import FEATURE_AUDIT_LOG, DEFAULT_FEATURES, get_features, is_enabled
@@ -138,9 +139,9 @@ def test_unknown_and_non_boolean_flags_are_ignored(feature_flags_env):
 
 
 class _Resp:
-    def __init__(self, data):
+    def __init__(self, data, count=None):
         self.data = data
-        self.count = len(data) if isinstance(data, list) else None
+        self.count = count
 
 
 class _Query:
@@ -148,9 +149,11 @@ class _Query:
         self.db, self.table = db, table
         self.filters, self.op, self.payload, self.single = [], "select", None, False
         self.window = (0, 999)
+        self.count = None
 
-    def select(self, columns="*", **_):
+    def select(self, columns="*", count=None, **_):
         self.db.selects.append((self.table, columns))
+        self.count = count
         return self
 
     def eq(self, key, value):
@@ -171,7 +174,8 @@ class _Query:
 
     def ilike(self, key, pattern):
         # LIKE semantics: % is any text, _ any character, backslash escapes.
-        parts = re.findall(r"\\.|.", pattern)
+        # PostgREST turns every * into %, and that can't be escaped.
+        parts = re.findall(r"\\.|.", pattern.replace("*", "%"))
         regex = "".join({"%": ".*", "_": "."}.get(p) or re.escape(p[-1]) for p in parts)
         self.filters.append(lambda row: re.fullmatch(regex, row.get(key) or "", re.I) is not None)
         return self
@@ -240,9 +244,13 @@ class _Query:
         if self.single:
             return _Resp(matched[0]) if matched else None
         if self.op == "select":
-            # Like Supabase, never return more than 1000 rows at once.
+            # Like Supabase, never return more than max_rows at once, and
+            # refuse a range past the end when the total was asked for.
             start, end = self.window
-            matched = matched[start : min(end + 1, start + 1000)]
+            total = len(matched) if self.count else None
+            if total is not None and start and start >= total:
+                raise APIError({"code": "PGRST103", "message": "Requested range not satisfiable"})
+            return _Resp(matched[start : min(end + 1, start + self.db.max_rows)], total)
         return _Resp(matched)
 
 
@@ -251,6 +259,7 @@ class _FakeDB:
         self.tables = {name: [dict(row) for row in rows] for name, rows in (tables or {}).items()}
         self.selects = []
         self.or_filters = []
+        self.max_rows = 1000
         self.invites = []
         db = self
 
@@ -673,6 +682,35 @@ def test_adding_a_disabled_category_brings_it_back(fake_db):
     assert client.post("/api/categories", json={"name": "Plumbing", "type": "expense"}).status_code == 409
     # Wildcards are literal: this is a new name, not a match for "Plumbing".
     assert client.post("/api/categories", json={"name": "Plumb%", "type": "expense"}).status_code == 201
+    assert client.post("/api/categories", json={"name": "Plumb*", "type": "expense"}).status_code == 201
+    assert client.patch("/api/categories/c-1", json={"name": "Pl*"}).status_code == 200
+
+
+def test_a_disabled_category_keeps_a_type_its_entries_fit(fake_db):
+    db = fake_db({"categories": [{"id": "c-1", "site_id": None, "created_by": "builder-1", "name": "Plumbing", "type": "expense", "is_active": False}]})
+    client = TestClient(app)
+
+    refused = client.post("/api/categories", json={"name": "Plumbing", "type": "income"})
+    assert refused.status_code == 409
+    assert "expense" in refused.json()["detail"]
+    assert db.tables["categories"][0]["is_active"] is False
+    assert client.post("/api/categories", json={"name": "Plumbing", "type": "both"}).json()["type"] == "both"
+
+
+def test_ledger_page_past_the_end_is_empty_with_the_real_total(fake_db):
+    fake_db({"sites": [SITE], "ledger_entries": _many_entries(50)})
+    response = TestClient(app).get("/api/sites/site-1/ledger", params={"page": 2, "page_size": 50})
+
+    assert response.status_code == 200
+    assert response.json()["items"] == []
+    assert response.json()["total"] == 50
+
+
+def test_totals_are_complete_when_the_server_returns_fewer_rows_per_page(fake_db):
+    db = fake_db({"sites": [SITE], "ledger_entries": _many_entries(250)})
+    db.max_rows = 100
+
+    assert TestClient(app).get("/api/sites/site-1/summary").json()["entry_count"] == 250
 
 
 def test_ledger_search_matches_category_names(fake_db):

@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFil
 from fastapi.responses import StreamingResponse
 
 from .config import get_settings
-from .dependencies import Builder, User, ensure_site_access, ensure_site_active, fetch_all, forget_profile, get_admin_client, get_auth_client, maybe_one, require_feature
+from .dependencies import Builder, User, ensure_site_access, ensure_site_active, fetch_all, forget_profile, get_admin_client, get_auth_client, maybe_one, require_feature, run_page
 from .features import FEATURE_AUDIT_LOG, FEATURE_CATEGORIES, FEATURE_NOTES, get_features, is_enabled
 from .schemas import CategoryCreate, CategoryUpdate, InvitationCreate, LedgerCreate, LedgerUpdate, NoteCreate, NoteUpdate, ProfileUpdate, SiteCreate, SiteUpdate
 from .services import record_audit
@@ -90,7 +90,7 @@ def workspace_overview(user: User):
         site_response = db.table("sites").select("id,name,budget,status,location").in_("id", site_ids).neq("status", "archived").execute() if site_ids else None
         sites = site_response.data if site_response else []
     site_ids = [site["id"] for site in sites]
-    entries = fetch_all(lambda: db.table("ledger_entries").select("site_id,entry_type,amount,entry_date").in_("site_id", site_ids).is_("deleted_at", "null").order("id")) if site_ids else []
+    entries = fetch_all(lambda: db.table("ledger_entries").select("site_id,entry_type,amount,entry_date", count="exact").in_("site_id", site_ids).is_("deleted_at", "null").order("id")) if site_ids else []
     totals = {"income": Decimal("0"), "expenses": Decimal("0"), "balance": Decimal("0"), "budget": Decimal("0"), "entry_count": len(entries)}
     by_site = {site["id"]: {"income": Decimal("0"), "expenses": Decimal("0"), "balance": Decimal("0")} for site in sites}
     by_month: dict[str, dict[str, Decimal]] = {}
@@ -139,7 +139,7 @@ def list_updates(user: User, since: datetime | None = Query(default=None)):
     over_budget = []
     if builder:
         spent: dict[str, Decimal] = {}
-        rows = fetch_all(lambda: db.table("ledger_entries").select("site_id,amount").in_("site_id", list(names)).eq("entry_type", "expense").is_("deleted_at", "null").order("id"))
+        rows = fetch_all(lambda: db.table("ledger_entries").select("site_id,amount", count="exact").in_("site_id", list(names)).eq("entry_type", "expense").is_("deleted_at", "null").order("id"))
         for row in rows:
             spent[row["site_id"]] = spent.get(row["site_id"], Decimal("0")) + Decimal(str(row["amount"]))
         for site in sites:
@@ -153,7 +153,7 @@ def list_updates(user: User, since: datetime | None = Query(default=None)):
     recent_from = (now - timedelta(days=30)).isoformat()
     recent = fetch_all(
         lambda: db.table("ledger_entries")
-        .select("id,site_id,entry_type,amount,paid_to,entry_date,created_at,created_by,categories(name),attachments(id),profiles!ledger_entries_created_by_fkey(full_name,email)")
+        .select("id,site_id,entry_type,amount,paid_to,entry_date,created_at,created_by,categories(name),attachments(id),profiles!ledger_entries_created_by_fkey(full_name,email)", count="exact")
         .in_("site_id", list(names))
         .is_("deleted_at", "null")
         .gte("created_at", recent_from)
@@ -247,6 +247,13 @@ def _like_literal(text: str) -> str:
     return re.sub(r"([\\%_])", r"\\\1", text)
 
 
+def _category_named(db, user_id: str, name: str) -> dict | None:
+    """The user's category with this name, ignoring case. Compared here because
+    PostgREST's ilike also treats * as a wildcard, with no way to escape it."""
+    rows = db.table("categories").select("id,name,type,is_active").is_("site_id", "null").eq("created_by", user_id).execute().data or []
+    return next((row for row in rows if row["name"].lower() == name.lower()), None)
+
+
 @categories_router.get("/categories")
 def list_my_categories(user: User):
     return (
@@ -266,21 +273,15 @@ def list_my_categories(user: User):
 @categories_router.post("/categories", status_code=status.HTTP_201_CREATED)
 def create_my_category(payload: CategoryCreate, user: User):
     db = get_admin_client()
-    existing = (
-        db.table("categories")
-        .select("id,is_active")
-        .is_("site_id", "null")
-        .eq("created_by", user.id)
-        .ilike("name", _like_literal(payload.name))
-        .limit(1)
-        .execute()
-        .data
-    )
-    if existing and existing[0]["is_active"]:
+    existing = _category_named(db, user.id, payload.name)
+    if existing and existing["is_active"]:
         raise HTTPException(status_code=409, detail="A category with this name already exists")
     if existing:
-        # Adding a disabled category again brings it back, with its history.
-        return db.table("categories").update({**payload.model_dump(), "is_active": True}).eq("id", existing[0]["id"]).execute().data[0]
+        # Adding a disabled category again brings it back, with its history. Its
+        # old entries must still fit, so the type can only widen to "both".
+        if payload.type not in (existing["type"], "both"):
+            raise HTTPException(status_code=409, detail=f"You already used this name for a category of type “{existing['type']}”. Add it with that type, or choose another name.")
+        return db.table("categories").update({**payload.model_dump(), "is_active": True}).eq("id", existing["id"]).execute().data[0]
     return db.table("categories").insert({**payload.model_dump(), "created_by": user.id}).execute().data[0]
 
 
@@ -304,18 +305,8 @@ def update_my_category(category_id: str, payload: CategoryUpdate, user: User):
     if not changes:
         return current
     if "name" in changes:
-        existing = (
-            db.table("categories")
-            .select("id")
-            .is_("site_id", "null")
-            .eq("created_by", user.id)
-            .ilike("name", _like_literal(changes["name"]))
-            .neq("id", category_id)
-            .limit(1)
-            .execute()
-            .data
-        )
-        if existing:
+        existing = _category_named(db, user.id, changes["name"])
+        if existing and existing["id"] != category_id:
             raise HTTPException(status_code=409, detail="A category with this name already exists")
     return db.table("categories").update(changes).eq("id", category_id).execute().data[0]
 
@@ -535,25 +526,33 @@ def list_ledger(
 ):
     site = ensure_site_access(site_id, user)
     db = get_admin_client()
-    query = db.table("ledger_entries").select("*, categories(name,type), profiles!ledger_entries_created_by_fkey(full_name,email)", count="exact").eq("site_id", site_id).is_("deleted_at", "null").order("entry_date", desc=True).order("created_at", desc=True).order("id")
-    if entry_type:
-        query = query.eq("entry_type", entry_type)
-    if category_id:
-        query = query.eq("category_id", category_id)
-    if from_date:
-        query = query.gte("entry_date", from_date.isoformat())
-    if to_date:
-        query = query.lte("entry_date", to_date.isoformat())
     # PostgREST's or= syntax treats , ( ) as separators, so drop them.
     term = re.sub(r"[,()*%]", " ", search or "").strip()
+    matches = ""
     if term:
         matches = f"description.ilike.*{term}*,paid_to.ilike.*{term}*"
         category_ids = _category_ids_named(db, site, term)
         if category_ids:
             matches += f",category_id.in.({','.join(category_ids)})"
-        query = query.or_(matches)
+
+    def entries_query():
+        query = db.table("ledger_entries").select("*, categories(name,type), profiles!ledger_entries_created_by_fkey(full_name,email)", count="exact").eq("site_id", site_id).is_("deleted_at", "null").order("entry_date", desc=True).order("created_at", desc=True).order("id")
+        if entry_type:
+            query = query.eq("entry_type", entry_type)
+        if category_id:
+            query = query.eq("category_id", category_id)
+        if from_date:
+            query = query.gte("entry_date", from_date.isoformat())
+        if to_date:
+            query = query.lte("entry_date", to_date.isoformat())
+        return query.or_(matches) if matches else query
+
     start = (page - 1) * page_size
-    response = query.range(start, start + page_size - 1).execute()
+    response = run_page(entries_query().range(start, start + page_size - 1))
+    if response is None:
+        # Past the end, e.g. after deletes: an empty page, with the real total.
+        total = entries_query().range(0, 0).execute().count or 0
+        return {"items": [], "page": page, "page_size": page_size, "total": total}
     return {"items": response.data or [], "page": page, "page_size": page_size, "total": response.count or 0}
 
 
@@ -697,7 +696,7 @@ def delete_site_note(site_id: str, note_id: str, user: User):
 def site_summary(site_id: str, user: User):
     ensure_site_access(site_id, user)
     db = get_admin_client()
-    entries = fetch_all(lambda: db.table("ledger_entries").select("entry_type,amount,entry_date,category_id,categories(name)").eq("site_id", site_id).is_("deleted_at", "null").order("id"))
+    entries = fetch_all(lambda: db.table("ledger_entries").select("entry_type,amount,entry_date,category_id,categories(name)", count="exact").eq("site_id", site_id).is_("deleted_at", "null").order("id"))
     income = sum((Decimal(str(row["amount"])) for row in entries if row["entry_type"] == "income"), Decimal("0"))
     expenses = sum((Decimal(str(row["amount"])) for row in entries if row["entry_type"] == "expense"), Decimal("0"))
     by_category: dict[str, Decimal] = {}
@@ -709,7 +708,7 @@ def site_summary(site_id: str, user: User):
 
 
 def _monthly_rows(db, site_id: str, year: int | None = None) -> list[dict]:
-    entries = fetch_all(lambda: db.table("ledger_entries").select("entry_type,amount,entry_date").eq("site_id", site_id).is_("deleted_at", "null").order("id"))
+    entries = fetch_all(lambda: db.table("ledger_entries").select("entry_type,amount,entry_date", count="exact").eq("site_id", site_id).is_("deleted_at", "null").order("id"))
     months: dict[str, dict[str, Decimal]] = {}
     for row in entries:
         month = row["entry_date"][:7]
@@ -750,7 +749,8 @@ def export_report(site_id: str, user: User, month: str | None = Query(default=No
 
     def entries_query():
         query = db.table("ledger_entries").select(
-            "id,entry_date,entry_type,amount,paid_to,description,payment_method,reference,created_at,updated_at,categories(name),notes(content),attachments(file_name),profiles!ledger_entries_created_by_fkey(full_name,email)"
+            "id,entry_date,entry_type,amount,paid_to,description,payment_method,reference,created_at,updated_at,categories(name),notes(content),attachments(file_name),profiles!ledger_entries_created_by_fkey(full_name,email)",
+            count="exact",
         ).eq("site_id", site_id).is_("deleted_at", "null").order("entry_date", desc=True).order("id")
         return query.gte("entry_date", from_day).lte("entry_date", to_day) if month else query
 

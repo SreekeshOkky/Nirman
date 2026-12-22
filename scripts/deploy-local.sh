@@ -29,6 +29,31 @@ done
 echo "==> Checking prerequisites"
 ./scripts/check-prereqs.sh
 
+# Supabase names its Docker volumes after project_id in supabase/config.toml.
+# That used to be a hosted project's reference (20 letters), so an install from
+# then has its data under the old name and would seem empty now.
+project="$(sed -n 's/^project_id *= *"\(.*\)".*/\1/p' supabase/config.toml)"
+if [[ -z "$RESET" ]] && ! docker volume inspect "supabase_db_$project" >/dev/null 2>&1; then
+  old="$(docker volume ls -q | sed -nE 's/^supabase_db_([a-z]{20})$/\1/p')"
+  if [[ -n "$old" && -z "${IGNORE_OLD_DATA:-}" ]]; then
+    {
+      echo "! Found local Supabase data under an older project name:"
+      sed 's/^/    /' <<< "$old"
+      echo "  This app now uses \"$project\", which has no data yet. If the data above is"
+      echo "  this app's, copy it across first (the original is kept):"
+      echo
+      while IFS= read -r name; do
+        echo "    supabase stop --project-id $name"
+        echo "    for kind in db storage; do docker volume create --label com.supabase.cli.project=$project supabase_\${kind}_$project; docker run --rm -v supabase_\${kind}_$name:/from:ro -v supabase_\${kind}_$project:/to alpine cp -a /from/. /to/; done"
+      done <<< "$old"
+      echo
+      echo "  Then run this script again. To start with an empty database instead:"
+      echo "    IGNORE_OLD_DATA=1 ./scripts/deploy-local.sh"
+    } >&2
+    exit 1
+  fi
+fi
+
 echo "==> Starting local Supabase stack"
 if ! supabase status >/dev/null 2>&1; then
   supabase start
