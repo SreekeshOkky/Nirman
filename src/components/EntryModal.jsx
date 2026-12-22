@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Camera, Check, ChevronDown, Paperclip, ScanLine } from "lucide-react";
 import Modal from "./Modal";
+import { localDate } from "../lib/dates";
 
 const PAYMENT_METHODS = ["Cash", "UPI", "Bank Transfer"];
 const DEFAULTS_KEY = "entry-form-defaults";
@@ -188,7 +189,7 @@ export default function EntryModal({
             />
             {recent.length > 0 && (
               <div className="recent-payees">
-                <span>Recent:</span>
+                <span>Recent</span>
                 {recent.map((name) => (
                   <button
                     type="button"
@@ -203,12 +204,14 @@ export default function EntryModal({
           </div>
 
           <div className="field">
-            <label>Category</label>
+            <span className="field-label" id="entry-category-label">
+              Category
+            </span>
             {visibleCategories.length ? (
               <div
                 className="chip-group"
                 role="radiogroup"
-                aria-label="Category"
+                aria-labelledby="entry-category-label"
               >
                 {visibleCategories.map((category) => (
                   <label className="chip" key={category.id}>
@@ -238,10 +241,14 @@ export default function EntryModal({
           </div>
 
           <div className="field">
-            <label>
+            <span className="field-label" id="entry-how-label">
               How <span>Optional</span>
-            </label>
-            <div className="chip-group" role="radiogroup" aria-label="How">
+            </span>
+            <div
+              className="chip-group"
+              role="radiogroup"
+              aria-labelledby="entry-how-label"
+            >
               {PAYMENT_METHODS.map((method) => (
                 <label className="chip" key={method}>
                   <input
@@ -275,21 +282,19 @@ export default function EntryModal({
                 id="entry-date"
                 name="entry_date"
                 type="date"
-                defaultValue={
-                  e.entry_date || new Date().toISOString().slice(0, 10)
-                }
+                defaultValue={e.entry_date || localDate()}
                 required
               />
             </div>
             {!isEdit && (
               <div className="field">
-                <label>
+                <span className="field-label">
                   Receipt <span>Optional</span>
-                </label>
+                </span>
                 <label className={`receipt-tile ${receipt ? "attached" : ""}`}>
                   <input
                     type="file"
-                    accept="image/jpeg,image/png,application/pdf"
+                    accept="image/*,application/pdf"
                     onChange={(event) =>
                       setReceipt(event.target.files?.[0] || null)
                     }
@@ -366,7 +371,7 @@ export default function EntryModal({
           >
             <Check size={17} />{" "}
             {saving
-              ? "Saving..."
+              ? "Saving…"
               : isEdit
                 ? "Save changes"
                 : received

@@ -7,6 +7,7 @@ import time
 from typing import Annotated
 
 from fastapi import Depends, Header, HTTPException, status
+from postgrest.exceptions import APIError
 from supabase import Client, ClientOptions, create_client
 import httpx
 
@@ -79,6 +80,39 @@ def maybe_one(query) -> dict | None:
     return response.data if response else None
 
 
+def run_page(query):
+    """Run a `count="exact"` query limited by range(), or return None when the
+    range starts past the last row, which PostgREST reports as an error."""
+    try:
+        return query.execute()
+    except APIError as error:
+        if error.code == "PGRST103":
+            return None
+        raise
+
+
+# Rows to ask for at a time. Supabase may return fewer (its max_rows setting).
+PAGE_ROWS = 1000
+
+
+def fetch_all(build_query) -> list[dict]:
+    """Every row of a query, however many there are.
+
+    A single request is silently cut off at the server's max_rows, which would
+    make totals wrong. `build_query` must return a fresh query each time
+    (supabase-py's range() appends to the query it is called on), with
+    `count="exact"` so we know when to stop, and a stable order.
+    """
+    rows: list[dict] = []
+    while True:
+        page = run_page(build_query().range(len(rows), len(rows) + PAGE_ROWS - 1))
+        if page is None or not page.data:
+            return rows
+        rows.extend(page.data)
+        if page.count is not None and len(rows) >= page.count:
+            return rows
+
+
 # Profiles change rarely (name edits go through forget_profile), so each warm
 # API instance keeps them briefly instead of reading them on every request.
 PROFILE_TTL = 60
@@ -131,7 +165,9 @@ def get_current_user(authorization: Annotated[str | None, Header()] = None) -> C
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Profile is not configured")
     return CurrentUser(
         id=profile["id"],
-        email=profile.get("email") or token_email,
+        # The signed token is the authority on who this is; invitations are
+        # matched against this address.
+        email=token_email or profile.get("email") or "",
         role=profile["role"],
         full_name=profile.get("full_name") or "",
     )

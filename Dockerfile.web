@@ -7,7 +7,8 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
 
-COPY index.html ./
+COPY index.html vite.config.js ./
+COPY public ./public
 COPY src ./src
 
 # White-label / runtime config baked in at build time.

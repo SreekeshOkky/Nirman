@@ -2,7 +2,7 @@
 
 This project uses Supabase for authentication, PostgreSQL, storage, and row-level access control. The migration in `supabase/migrations/202409230001_initial_schema.sql` creates the initial application schema.
 
-The repository is linked to the existing hosted project **Nirman** with reference `yyvzvuycubhddfpfpdmk`.
+Your project reference is the ID in the Supabase dashboard URL. `supabase link` keeps it in `supabase/.temp/`, which is gitignored; do not commit it.
 
 ## 1. Create the project
 
@@ -31,10 +31,10 @@ supabase login
 Link the local repository to the hosted project:
 
 ```bash
-supabase link --project-ref yyvzvuycubhddfpfpdmk
+supabase link --project-ref YOUR_PROJECT_REF
 ```
 
-The linked project URL is `https://yyvzvuycubhddfpfpdmk.supabase.co`.
+The project URL is `https://YOUR_PROJECT_REF.supabase.co`.
 
 ## 3. Apply migrations
 
@@ -49,10 +49,10 @@ For local development, start the Supabase stack and apply migrations locally:
 
 ```bash
 supabase start
-supabase db reset
+supabase migration up --local
 ```
 
-`db reset` is destructive for the local database. Do not use it against production.
+`supabase db reset` erases the local database and rebuilds it. Do not use it against production.
 
 The checked-in `supabase/config.toml` configures hosted Auth for email signup and confirmation, keeps TOTP MFA enabled, and uses local development redirects. Add the production Vercel URL to `additional_redirect_urls` before running `supabase config push` for production.
 
@@ -67,7 +67,7 @@ supabase db diff --schema public
 Create `.env.local` for Vite:
 
 ```bash
-VITE_SUPABASE_URL=https://yyvzvuycubhddfpfpdmk.supabase.co
+VITE_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
 VITE_SUPABASE_ANON_KEY=YOUR_PUBLISHABLE_KEY
 VITE_API_URL=http://localhost:8000/api
 ```
@@ -75,7 +75,7 @@ VITE_API_URL=http://localhost:8000/api
 Create a separate server environment for FastAPI:
 
 ```bash
-SUPABASE_URL=https://yyvzvuycubhddfpfpdmk.supabase.co
+SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
 SUPABASE_ANON_KEY=YOUR_PUBLISHABLE_KEY
 SUPABASE_SECRET_KEY=YOUR_SUPABASE_SECRET_KEY
 SUPABASE_JWT_SECRET=YOUR_JWT_SECRET
@@ -102,21 +102,18 @@ The initial migration creates the `receipts` bucket as private. Upload files usi
 {site_id}/{ledger_entry_id}/{uuid}-{filename}
 ```
 
-Use signed URLs for viewing. Do not make the bucket public. Storage policies should verify that the requesting user owns or belongs to the referenced site. A later migration can add these policies once receipt uploads are enabled in the API.
+Use signed URLs for viewing. Do not make the bucket public. Browser roles can only read receipts, and only for sites they belong to; uploads go through the API, which checks the file and links it to an entry.
 
 ## 7. RLS behavior
 
 The migration enables RLS on every application table.
 
-- Builders can fully manage sites they own.
-- Supervisors can read sites where they are members.
-- Supervisors can insert ledger entries and notes for assigned sites.
-- Supervisors cannot update or delete ledger entries.
-- Only builders can create or change categories and members.
+- Browser roles (`anon`, `authenticated`) can only read, in both the app tables and the receipts bucket. Every change goes through FastAPI, which checks it and writes the audit log. New tables need the same: `revoke insert, update, delete, truncate on <table> from anon, authenticated;`
+- Builders can read sites they own; supervisors can read sites where they are members.
 - Audit logs are selectable only by the site owner.
 - Audit logs cannot be updated or deleted by normal users.
 
-FastAPI should still perform the same checks for useful error responses. RLS remains the database-level protection if a client bypasses the API.
+FastAPI should still perform the same checks for useful error responses. RLS and the missing write grants remain the database-level protection if a client bypasses the API.
 
 ## 8. Audit log implementation
 

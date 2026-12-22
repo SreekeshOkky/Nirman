@@ -126,6 +126,19 @@ export const api = {
       {},
       token,
     ),
+  // Every entry matching the filters, fetched a page at a time.
+  ledgerAll: async (siteId, params, token) => {
+    const items = [];
+    for (let page = 1; ; page += 1) {
+      const result = await api.ledger(
+        siteId,
+        { ...params, page, page_size: 100 },
+        token,
+      );
+      items.push(...result.items);
+      if (!result.items.length || items.length >= result.total) return items;
+    }
+  },
   createLedger: (siteId, data, token) =>
     apiRequest(
       `/sites/${siteId}/ledger`,
@@ -191,7 +204,8 @@ export const api = {
         }),
       )
       .then(async (response) => {
-        const data = await response.json();
+        // A proxy can refuse the upload with a page that isn't JSON.
+        const data = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(data.detail || "Upload failed");
         return data;
       });

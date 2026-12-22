@@ -72,6 +72,11 @@ the local Supabase stack (`supabase start`), applies migrations, seeds the first
 builder account, writes `.env`, then builds and starts the app with one
 `docker compose up`. The app is served at `http://localhost:8080`.
 
+Re-running it keeps existing data. `./scripts/deploy-local.sh --reset` erases the
+local database first; only use it when the user asks for a clean start.
+If it stops because it found data under an older project name, show the user the
+message and ask whether to copy that data or start empty.
+
 Prerequisites that must be available: Docker (with the daemon running) and the
 Supabase CLI. The script handles detection and guides installation.
 
@@ -114,7 +119,8 @@ SUPABASE_URL=... SUPABASE_SERVICE_KEY=... BUILDER_EMAIL=... BUILDER_PASSWORD=...
 
 # Local
 supabase start
-supabase db reset --yes --local
+supabase migration up --local     # apply new migrations, keep data
+supabase db reset --yes --local   # erase local data and rebuild
 supabase status -o env            # local anon/service keys
 docker compose up --build -d
 

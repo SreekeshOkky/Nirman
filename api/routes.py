@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFil
 from fastapi.responses import StreamingResponse
 
 from .config import get_settings
-from .dependencies import Builder, User, ensure_site_access, ensure_site_active, forget_profile, get_admin_client, get_auth_client, maybe_one, require_feature
+from .dependencies import Builder, User, ensure_site_access, ensure_site_active, fetch_all, forget_profile, get_admin_client, get_auth_client, maybe_one, require_feature, run_page
 from .features import FEATURE_AUDIT_LOG, FEATURE_CATEGORIES, FEATURE_NOTES, get_features, is_enabled
 from .schemas import CategoryCreate, CategoryUpdate, InvitationCreate, LedgerCreate, LedgerUpdate, NoteCreate, NoteUpdate, ProfileUpdate, SiteCreate, SiteUpdate
 from .services import record_audit
@@ -90,8 +90,7 @@ def workspace_overview(user: User):
         site_response = db.table("sites").select("id,name,budget,status,location").in_("id", site_ids).neq("status", "archived").execute() if site_ids else None
         sites = site_response.data if site_response else []
     site_ids = [site["id"] for site in sites]
-    entry_response = db.table("ledger_entries").select("site_id,entry_type,amount,entry_date").in_("site_id", site_ids).is_("deleted_at", "null").execute() if site_ids else None
-    entries = entry_response.data if entry_response else []
+    entries = fetch_all(lambda: db.table("ledger_entries").select("site_id,entry_type,amount,entry_date", count="exact").in_("site_id", site_ids).is_("deleted_at", "null").order("id")) if site_ids else []
     totals = {"income": Decimal("0"), "expenses": Decimal("0"), "balance": Decimal("0"), "budget": Decimal("0"), "entry_count": len(entries)}
     by_site = {site["id"]: {"income": Decimal("0"), "expenses": Decimal("0"), "balance": Decimal("0")} for site in sites}
     by_month: dict[str, dict[str, Decimal]] = {}
@@ -140,7 +139,7 @@ def list_updates(user: User, since: datetime | None = Query(default=None)):
     over_budget = []
     if builder:
         spent: dict[str, Decimal] = {}
-        rows = db.table("ledger_entries").select("site_id,amount").in_("site_id", list(names)).eq("entry_type", "expense").is_("deleted_at", "null").execute().data or []
+        rows = fetch_all(lambda: db.table("ledger_entries").select("site_id,amount", count="exact").in_("site_id", list(names)).eq("entry_type", "expense").is_("deleted_at", "null").order("id"))
         for row in rows:
             spent[row["site_id"]] = spent.get(row["site_id"], Decimal("0")) + Decimal(str(row["amount"]))
         for site in sites:
@@ -151,16 +150,15 @@ def list_updates(user: User, since: datetime | None = Query(default=None)):
         over_budget.sort(key=lambda item: item["pct"], reverse=True)
 
     # Recent entries only: older gaps are for the month-end review, not alerts.
-    recent = (
-        db.table("ledger_entries")
-        .select("id,site_id,entry_type,amount,paid_to,entry_date,created_at,created_by,categories(name),attachments(id),profiles!ledger_entries_created_by_fkey(full_name,email)")
+    recent_from = (now - timedelta(days=30)).isoformat()
+    recent = fetch_all(
+        lambda: db.table("ledger_entries")
+        .select("id,site_id,entry_type,amount,paid_to,entry_date,created_at,created_by,categories(name),attachments(id),profiles!ledger_entries_created_by_fkey(full_name,email)", count="exact")
         .in_("site_id", list(names))
         .is_("deleted_at", "null")
-        .gte("created_at", (now - timedelta(days=30)).isoformat())
+        .gte("created_at", recent_from)
         .order("created_at", desc=True)
-        .execute()
-        .data
-        or []
+        .order("id")
     )
     person = lambda row: (row.get("profiles") or {}).get("full_name") or (row.get("profiles") or {}).get("email") or ""
     missing = [
@@ -182,7 +180,7 @@ def list_updates(user: User, since: datetime | None = Query(default=None)):
     if builder:
         groups: dict[tuple[str, str], dict] = {}
         for row in recent:
-            created = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00"))
+            created = _parse_timestamp(row["created_at"])
             if row["created_by"] == user.id or created <= since:
                 continue
             group = groups.setdefault((row["site_id"], row["created_by"]), {"site_id": row["site_id"], "site_name": names[row["site_id"]], "added_by": person(row), "count": 0, "total": Decimal("0"), "latest_at": row["created_at"]})
@@ -214,7 +212,7 @@ def read_site(site_id: str, user: User):
 def update_site(site_id: str, payload: SiteUpdate, user: Builder):
     db = get_admin_client()
     current = ensure_site_access(site_id, user, builder_only=True)
-    changes = payload.model_dump(mode="json", exclude_none=True)
+    changes = _changes(payload, {"description", "location", "client_name", "budget", "start_date", "expected_end_date"})
     if not changes:
         return current
     site = db.table("sites").update(changes).eq("id", site_id).eq("owner_id", user.id).execute().data[0]
@@ -244,6 +242,18 @@ def activate_site(site_id: str, user: Builder):
     return updated
 
 
+def _like_literal(text: str) -> str:
+    """Escape LIKE wildcards so a name only matches itself."""
+    return re.sub(r"([\\%_])", r"\\\1", text)
+
+
+def _category_named(db, user_id: str, name: str) -> dict | None:
+    """The user's category with this name, ignoring case. Compared here because
+    PostgREST's ilike also treats * as a wildcard, with no way to escape it."""
+    rows = db.table("categories").select("id,name,type,is_active").is_("site_id", "null").eq("created_by", user_id).execute().data or []
+    return next((row for row in rows if row["name"].lower() == name.lower()), None)
+
+
 @categories_router.get("/categories")
 def list_my_categories(user: User):
     return (
@@ -263,18 +273,15 @@ def list_my_categories(user: User):
 @categories_router.post("/categories", status_code=status.HTTP_201_CREATED)
 def create_my_category(payload: CategoryCreate, user: User):
     db = get_admin_client()
-    existing = (
-        db.table("categories")
-        .select("id")
-        .is_("site_id", "null")
-        .eq("created_by", user.id)
-        .ilike("name", payload.name)
-        .limit(1)
-        .execute()
-        .data
-    )
-    if existing:
+    existing = _category_named(db, user.id, payload.name)
+    if existing and existing["is_active"]:
         raise HTTPException(status_code=409, detail="A category with this name already exists")
+    if existing:
+        # Adding a disabled category again brings it back, with its history. Its
+        # old entries must still fit, so the type can only widen to "both".
+        if payload.type not in (existing["type"], "both"):
+            raise HTTPException(status_code=409, detail=f"You already used this name for a category of type “{existing['type']}”. Add it with that type, or choose another name.")
+        return db.table("categories").update({**payload.model_dump(), "is_active": True}).eq("id", existing["id"]).execute().data[0]
     return db.table("categories").insert({**payload.model_dump(), "created_by": user.id}).execute().data[0]
 
 
@@ -298,18 +305,8 @@ def update_my_category(category_id: str, payload: CategoryUpdate, user: User):
     if not changes:
         return current
     if "name" in changes:
-        existing = (
-            db.table("categories")
-            .select("id")
-            .is_("site_id", "null")
-            .eq("created_by", user.id)
-            .ilike("name", changes["name"])
-            .neq("id", category_id)
-            .limit(1)
-            .execute()
-            .data
-        )
-        if existing:
+        existing = _category_named(db, user.id, changes["name"])
+        if existing and existing["id"] != category_id:
             raise HTTPException(status_code=409, detail="A category with this name already exists")
     return db.table("categories").update(changes).eq("id", category_id).execute().data[0]
 
@@ -378,8 +375,21 @@ def _accept(db, invitation: dict, user_id: str, actor_email: str) -> None:
     record_audit(db, site_id=invitation["site_id"], actor_id=user_id, action="invitation_accepted", entity_type="invitation", entity_id=invitation["id"], description=f"{actor_email} joined the site")
 
 
+def _changes(payload, clearable: set[str]) -> dict:
+    """Fields the client sent. An explicit null clears an optional field and is
+    ignored for a required one."""
+    sent = payload.model_dump(mode="json", exclude_unset=True)
+    return {key: value for key, value in sent.items() if value is not None or key in clearable}
+
+
+def _parse_timestamp(value: str) -> datetime:
+    # Postgres trims trailing zeros (".02244"); Python < 3.11 only parses 3 or 6 fraction digits.
+    value = re.sub(r"\.(\d{1,6})(?=[+-]|$)", lambda m: "." + m.group(1).ljust(6, "0"), value.replace("Z", "+00:00"))
+    return datetime.fromisoformat(value)
+
+
 def _is_expired(invitation: dict) -> bool:
-    return datetime.fromisoformat(invitation["expires_at"].replace("Z", "+00:00")) < datetime.now(timezone.utc)
+    return _parse_timestamp(invitation["expires_at"]) < datetime.now(timezone.utc)
 
 
 @router.post("/sites/{site_id}/members/invite", status_code=status.HTTP_201_CREATED)
@@ -493,6 +503,15 @@ def remove_member(site_id: str, member_id: str, user: Builder):
     return {"removed": True}
 
 
+def _category_ids_named(db, site: dict, term: str) -> list[str]:
+    """Categories usable on this site whose name contains `term`, including
+    disabled ones: older entries still carry them."""
+    pattern = f"%{_like_literal(term)}%"
+    site_rows = db.table("categories").select("id").eq("site_id", site["id"]).ilike("name", pattern).execute().data or []
+    owner_rows = db.table("categories").select("id").is_("site_id", "null").eq("created_by", site["owner_id"]).ilike("name", pattern).execute().data or []
+    return [row["id"] for row in site_rows + owner_rows]
+
+
 @router.get("/sites/{site_id}/ledger")
 def list_ledger(
     site_id: str,
@@ -505,22 +524,35 @@ def list_ledger(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=25, ge=1, le=100),
 ):
-    ensure_site_access(site_id, user)
-    query = get_admin_client().table("ledger_entries").select("*, categories(name,type), profiles!ledger_entries_created_by_fkey(full_name,email)", count="exact").eq("site_id", site_id).is_("deleted_at", "null").order("entry_date", desc=True)
-    if entry_type:
-        query = query.eq("entry_type", entry_type)
-    if category_id:
-        query = query.eq("category_id", category_id)
-    if from_date:
-        query = query.gte("entry_date", from_date.isoformat())
-    if to_date:
-        query = query.lte("entry_date", to_date.isoformat())
+    site = ensure_site_access(site_id, user)
+    db = get_admin_client()
     # PostgREST's or= syntax treats , ( ) as separators, so drop them.
     term = re.sub(r"[,()*%]", " ", search or "").strip()
+    matches = ""
     if term:
-        query = query.or_(f"description.ilike.*{term}*,paid_to.ilike.*{term}*")
+        matches = f"description.ilike.*{term}*,paid_to.ilike.*{term}*"
+        category_ids = _category_ids_named(db, site, term)
+        if category_ids:
+            matches += f",category_id.in.({','.join(category_ids)})"
+
+    def entries_query():
+        query = db.table("ledger_entries").select("*, categories(name,type), profiles!ledger_entries_created_by_fkey(full_name,email)", count="exact").eq("site_id", site_id).is_("deleted_at", "null").order("entry_date", desc=True).order("created_at", desc=True).order("id")
+        if entry_type:
+            query = query.eq("entry_type", entry_type)
+        if category_id:
+            query = query.eq("category_id", category_id)
+        if from_date:
+            query = query.gte("entry_date", from_date.isoformat())
+        if to_date:
+            query = query.lte("entry_date", to_date.isoformat())
+        return query.or_(matches) if matches else query
+
     start = (page - 1) * page_size
-    response = query.range(start, start + page_size - 1).execute()
+    response = run_page(entries_query().range(start, start + page_size - 1))
+    if response is None:
+        # Past the end, e.g. after deletes: an empty page, with the real total.
+        total = entries_query().range(0, 0).execute().count or 0
+        return {"items": [], "page": page, "page_size": page_size, "total": total}
     return {"items": response.data or [], "page": page, "page_size": page_size, "total": response.count or 0}
 
 
@@ -576,7 +608,7 @@ def update_ledger_entry(site_id: str, entry_id: str, payload: LedgerUpdate, user
     current = maybe_one(db.table("ledger_entries").select("*").eq("site_id", site_id).eq("id", entry_id).is_("deleted_at", "null"))
     if not current:
         raise HTTPException(status_code=404, detail="Ledger entry not found")
-    changes = payload.model_dump(mode="json", exclude_none=True)
+    changes = _changes(payload, {"paid_to", "payment_method", "reference"})
     if "entry_type" in changes and changes["entry_type"] != current["entry_type"]:
         raise HTTPException(status_code=400, detail="The entry type cannot be changed when editing. Delete and recreate the entry instead.")
     entry_type = changes.get("entry_type", current["entry_type"])
@@ -663,7 +695,8 @@ def delete_site_note(site_id: str, note_id: str, user: User):
 @router.get("/sites/{site_id}/summary")
 def site_summary(site_id: str, user: User):
     ensure_site_access(site_id, user)
-    entries = get_admin_client().table("ledger_entries").select("entry_type,amount,entry_date,category_id,categories(name)").eq("site_id", site_id).is_("deleted_at", "null").execute().data or []
+    db = get_admin_client()
+    entries = fetch_all(lambda: db.table("ledger_entries").select("entry_type,amount,entry_date,category_id,categories(name)", count="exact").eq("site_id", site_id).is_("deleted_at", "null").order("id"))
     income = sum((Decimal(str(row["amount"])) for row in entries if row["entry_type"] == "income"), Decimal("0"))
     expenses = sum((Decimal(str(row["amount"])) for row in entries if row["entry_type"] == "expense"), Decimal("0"))
     by_category: dict[str, Decimal] = {}
@@ -675,7 +708,7 @@ def site_summary(site_id: str, user: User):
 
 
 def _monthly_rows(db, site_id: str, year: int | None = None) -> list[dict]:
-    entries = db.table("ledger_entries").select("entry_type,amount,entry_date").eq("site_id", site_id).is_("deleted_at", "null").execute().data or []
+    entries = fetch_all(lambda: db.table("ledger_entries").select("entry_type,amount,entry_date", count="exact").eq("site_id", site_id).is_("deleted_at", "null").order("id"))
     months: dict[str, dict[str, Decimal]] = {}
     for row in entries:
         month = row["entry_date"][:7]
@@ -695,8 +728,9 @@ def monthly_report(site_id: str, user: User, year: int | None = None):
 
 
 def _csv_cell(value) -> str:
+    """Stop spreadsheets from running user-entered text as a formula."""
     text = str(value or "")
-    if text[:1] in {"=", "+", "-", "@"}:
+    if text[:1] in {"=", "+", "-", "@", "\t", "\r"}:
         text = "'" + text
     return text
 
@@ -704,23 +738,23 @@ def _csv_cell(value) -> str:
 @router.get("/sites/{site_id}/reports/export")
 def export_report(site_id: str, user: User, month: str | None = Query(default=None, max_length=7)):
     site = ensure_site_access(site_id, user)
-    query = (
-        get_admin_client()
-        .table("ledger_entries")
-        .select(
-            "id,entry_date,entry_type,amount,paid_to,description,payment_method,reference,created_at,updated_at,categories(name),notes(content),attachments(file_name),profiles!ledger_entries_created_by_fkey(full_name,email)"
-        )
-        .eq("site_id", site_id)
-        .is_("deleted_at", "null")
-        .order("entry_date", desc=True)
-    )
+    from_day = to_day = None
     if month:
         year, _, mon = month.partition("-")
-        if not (year.isdigit() and mon.isdigit() and 1 <= int(mon) <= 12):
+        if not (re.fullmatch(r"\d{4}-\d{2}", month) and int(year) >= 1 and 1 <= int(mon) <= 12):
             raise HTTPException(status_code=422, detail="month must be in YYYY-MM format")
         last_day = calendar.monthrange(int(year), int(mon))[1]
-        query = query.gte("entry_date", f"{month}-01").lte("entry_date", f"{month}-{last_day:02d}")
-    rows = query.execute().data or []
+        from_day, to_day = f"{month}-01", f"{month}-{last_day:02d}"
+    db = get_admin_client()
+
+    def entries_query():
+        query = db.table("ledger_entries").select(
+            "id,entry_date,entry_type,amount,paid_to,description,payment_method,reference,created_at,updated_at,categories(name),notes(content),attachments(file_name),profiles!ledger_entries_created_by_fkey(full_name,email)",
+            count="exact",
+        ).eq("site_id", site_id).is_("deleted_at", "null").order("entry_date", desc=True).order("id")
+        return query.gte("entry_date", from_day).lte("entry_date", to_day) if month else query
+
+    rows = fetch_all(entries_query)
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(
@@ -734,23 +768,34 @@ def export_report(site_id: str, user: User, month: str | None = Query(default=No
             [
                 row.get("entry_date", ""),
                 row.get("entry_type", ""),
-                (row.get("categories") or {}).get("name", ""),
+                _csv_cell((row.get("categories") or {}).get("name")),
                 _csv_cell(row.get("paid_to")),
                 row.get("amount", ""),
                 _csv_cell(row.get("description")),
-                row.get("payment_method", ""),
+                _csv_cell(row.get("payment_method")),
                 _csv_cell(row.get("reference")),
-                notes,
-                (row.get("profiles") or {}).get("full_name", ""),
+                _csv_cell(notes),
+                _csv_cell((row.get("profiles") or {}).get("full_name")),
                 row.get("created_at", ""),
                 updated_at if updated_at != row.get("created_at") else "",
-                receipts,
+                _csv_cell(receipts),
             ]
         )
-    record_audit(get_admin_client(), site_id=site_id, actor_id=user.id, action="report_exported", entity_type="report", description="Exported ledger report")
+    record_audit(db, site_id=site_id, actor_id=user.id, action="report_exported", entity_type="report", description="Exported ledger report")
     fn_suffix = f"-{month}" if month else ""
     fn_site = re.sub(r"[^A-Za-z0-9]+", "-", site.get("name") or "").strip("-").lower() or site_id
     return StreamingResponse(iter([output.getvalue()]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{fn_site}{fn_suffix}-ledger.csv"'})
+
+
+# Vercel refuses request bodies over 4.5 MB before they reach the API. The app
+# shrinks photos to fit (src/lib/receipt.js).
+MAX_RECEIPT_BYTES = 4 * 1024 * 1024
+
+
+def _storage_name(filename: str | None) -> str:
+    """Storage paths only take plain characters; the original name is kept in
+    the attachments table."""
+    return re.sub(r"[^A-Za-z0-9.-]+", "-", filename or "").strip(".-")[-80:] or "receipt"
 
 
 @router.post("/sites/{site_id}/attachments", status_code=status.HTTP_201_CREATED)
@@ -759,12 +804,12 @@ def upload_attachment(site_id: str, user: User, file: UploadFile = File(...), le
     if file.content_type not in {"image/jpeg", "image/png", "application/pdf"}:
         raise HTTPException(status_code=415, detail="Only JPG, PNG, and PDF receipts are supported")
     content = file.file.read()
-    if len(content) > 10 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Receipt must be smaller than 10MB")
+    if len(content) > MAX_RECEIPT_BYTES:
+        raise HTTPException(status_code=413, detail="Receipt must be 4 MB or smaller")
     db = get_admin_client()
     if ledger_entry_id and not maybe_one(db.table("ledger_entries").select("id").eq("id", ledger_entry_id).eq("site_id", site_id).is_("deleted_at", "null")):
         raise HTTPException(status_code=404, detail="Ledger entry not found")
-    path = f"{site_id}/{ledger_entry_id or 'site'}/{datetime.now(timezone.utc).timestamp()}-{file.filename}"
+    path = f"{site_id}/{ledger_entry_id or 'site'}/{datetime.now(timezone.utc).timestamp()}-{_storage_name(file.filename)}"
     db.storage.from_("receipts").upload(path, content, {"content-type": file.content_type or "application/octet-stream"})
     attachment = db.table("attachments").insert({"site_id": site_id, "ledger_entry_id": ledger_entry_id, "uploaded_by": user.id, "file_name": file.filename, "storage_path": path, "mime_type": file.content_type, "file_size": len(content)}).execute().data[0]
     signed = db.storage.from_("receipts").create_signed_url(path, 3600)
