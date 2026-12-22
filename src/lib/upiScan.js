@@ -2,6 +2,8 @@
 // Tesseract (WASM, runs entirely in the browser), and heuristically map the
 // text to a ledger entry. No screenshot ever leaves the device.
 
+import { localDate } from "./dates.js";
+
 const APPS = [
   { re: /super\s*\.?\s*money|supermoney|superyes/i, name: "super.money" },
   { re: /phonepe/i, name: "PhonePe" },
@@ -230,7 +232,7 @@ export function parseUpiReceipt(text, categories = []) {
   const entry_type = SCAN_ENTRY_TYPE;
 
   const amount = parseAmount(raw);
-  const entry_date = parseDate(raw) || new Date().toISOString().slice(0, 10);
+  const entry_date = parseDate(raw) || localDate();
   const counterparty = parseCounterparty(raw);
   const reference = parseReference(raw);
   const category_id = suggestCategory(raw, categories, entry_type);
@@ -250,7 +252,7 @@ export function parseUpiReceipt(text, categories = []) {
   };
 }
 
-function loadImage(src) {
+export function loadImage(src) {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => resolve(img);

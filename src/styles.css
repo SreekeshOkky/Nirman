@@ -752,6 +752,14 @@ strong {
   border-top: var(--rule-bar) solid var(--color-rule);
 }
 
+.ledger-more {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 16px;
+}
 .empty-state {
   display: grid;
   justify-items: start;

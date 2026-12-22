@@ -6,8 +6,16 @@ import EntryModal from "../components/EntryModal";
 import EntryDetailModal from "../components/EntryDetailModal";
 import Modal from "../components/Modal";
 import { api } from "../lib/api";
+import { prepareReceipt } from "../lib/receipt";
 import { scanUpiScreenshot } from "../lib/upiScan";
 import { takePendingShare, takeSharedFile } from "../lib/shareTarget";
+
+const PAGE_SIZE = 50;
+
+const uniqueById = (rows) => [
+  ...new Map(rows.map((row) => [row.id, row])).values(),
+];
+
 export default function LedgerPage({
   embedded = false,
   siteId,
@@ -18,10 +26,20 @@ export default function LedgerPage({
   site,
   refreshUpdates,
 }) {
+  // The rows on screen: searched and filtered by the server, `pages` long.
   const [entries, setEntries] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [pages, setPages] = useState(1);
+  const [listLoading, setListLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  // Latest entries regardless of search, for the entry form's suggestions.
+  const [recent, setRecent] = useState(null);
   const [categories, setCategories] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [categoriesLoading, setCategoriesLoading] = useState(true);
+  const loading = categoriesLoading || recent === null;
   const [query, setQuery] = useState("");
+  // `query` once typing pauses.
+  const [search, setSearch] = useState("");
   const [type, setType] = useState("all");
   const [show, setShow] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -43,21 +61,21 @@ export default function LedgerPage({
   // How often each category is used, so the entry form can list them first.
   const usage = useMemo(() => {
     const counts = {};
-    entries.forEach((entry) => {
+    (recent || []).forEach((entry) => {
       counts[entry.category_id] = (counts[entry.category_id] || 0) + 1;
     });
     return counts;
-  }, [entries]);
+  }, [recent]);
   // Recent names for the "Paid to" / "Received from" suggestions, newest first.
   const payees = useMemo(() => {
     const seen = { expense: [], income: [] };
-    entries.forEach((entry) => {
+    (recent || []).forEach((entry) => {
       const name = entry.paid_to?.trim();
       const list = seen[entry.entry_type];
       if (name && list && !list.includes(name)) list.push(name);
     });
     return seen;
-  }, [entries]);
+  }, [recent]);
   // "Add" buttons link here with ?add=1; Updates links to one entry with
   // ?view=<id> (e.g. to add a missing receipt).
   useEffect(() => {
@@ -77,23 +95,91 @@ export default function LedgerPage({
   useEffect(() => {
     if (!siteId) return;
     let cancelled = false;
-    setLoading(true);
-    Promise.all([api.categories(siteId, token), api.ledger(siteId, {}, token)])
-      .then(([cats, ledger]) => {
-        if (cancelled) return;
-        setCategories(cats);
-        setEntries(ledger.items);
+    setCategoriesLoading(true);
+    api
+      .categories(siteId, token)
+      .then((cats) => {
+        if (!cancelled) setCategories(cats);
       })
       .catch((error) => {
         if (!cancelled) flash(error.message);
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled) setCategoriesLoading(false);
       });
     return () => {
       cancelled = true;
     };
   }, [siteId, token]);
+  // Another site starts from a clean list.
+  useEffect(() => {
+    setRecent(null);
+    setEntries([]);
+    setQuery("");
+    setSearch("");
+    setType("all");
+  }, [siteId]);
+  useEffect(() => {
+    const timer = window.setTimeout(() => setSearch(query.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+  const fetchPage = (page) =>
+    api.ledger(
+      siteId,
+      {
+        page,
+        page_size: PAGE_SIZE,
+        ...(search ? { search } : {}),
+        ...(type === "all" ? {} : { entry_type: type }),
+      },
+      token,
+    );
+  // Only the newest list request may update the screen.
+  const listRequest = useRef(0);
+  const loadPages = async (count) => {
+    const request = ++listRequest.current;
+    const results = await Promise.all(
+      Array.from({ length: count }, (_, index) => fetchPage(index + 1)),
+    );
+    if (request !== listRequest.current) return;
+    setEntries(uniqueById(results.flatMap((result) => result.items)));
+    setTotal(results[0].total);
+    setPages(count);
+    if (!search && type === "all") setRecent(results[0].items);
+  };
+  useEffect(() => {
+    if (!siteId) return;
+    let cancelled = false;
+    setListLoading(true);
+    loadPages(1)
+      .catch((error) => {
+        if (cancelled) return;
+        flash(error.message);
+        setRecent((current) => current ?? []);
+      })
+      .finally(() => {
+        if (!cancelled) setListLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      listRequest.current += 1;
+    };
+  }, [siteId, token, search, type]);
+  async function loadMore() {
+    const request = ++listRequest.current;
+    setLoadingMore(true);
+    try {
+      const result = await fetchPage(pages + 1);
+      if (request !== listRequest.current) return;
+      setEntries((current) => uniqueById([...current, ...result.items]));
+      setTotal(result.total);
+      setPages(pages + 1);
+    } catch (error) {
+      flash(error.message);
+    } finally {
+      setLoadingMore(false);
+    }
+  }
   // If a screenshot was shared to the app, scan it once the site data is ready.
   const shareHandled = useRef(false);
   useEffect(() => {
@@ -109,26 +195,20 @@ export default function LedgerPage({
       active = false;
     };
   }, [loading]);
-  const filtered = entries.filter(
-    (entry) =>
-      (!query ||
-        `${entry.categories?.name} ${entry.paid_to || ""} ${entry.description || ""}`
-          .toLowerCase()
-          .includes(query.toLowerCase())) &&
-      (type === "all" || entry.entry_type === type),
-  );
+  const filtering = Boolean(search) || type !== "all";
   const refresh = async () => {
-    const ledger = await api.ledger(siteId, {}, token);
-    setEntries(ledger.items);
+    await loadPages(pages);
     outlet?.refreshSummary?.();
     refreshUpdates?.();
   };
   async function create(event, receiptFile, { again = false } = {}) {
     event.preventDefault();
     setSaving(true);
+    let payload;
+    let receiptError = null;
     try {
       const form = new FormData(event.currentTarget);
-      const payload = {
+      payload = {
         entry_type: form.get("entry_type"),
         category_id: form.get("category_id"),
         amount: Number(form.get("amount")),
@@ -139,24 +219,39 @@ export default function LedgerPage({
         reference: form.get("reference")?.trim() || null,
         note: form.get("note")?.trim() || null,
       };
+      // Reject an unusable receipt before anything is saved.
+      const receipt = receiptFile?.size
+        ? await prepareReceipt(receiptFile)
+        : null;
       const entry = await api.createLedger(siteId, payload, token);
-      if (receiptFile?.size)
-        await api.uploadAttachment(siteId, receiptFile, token, entry.id);
-      await refresh();
-      setPrefill(null);
-      setPrefillReceipt(null);
-      if (again) setFormKey((key) => key + 1);
-      else setShow(false);
-      flash(
-        payload.entry_type === "income"
-          ? "Money received saved"
-          : "Payment saved",
-      );
+      if (receipt)
+        await api
+          .uploadAttachment(siteId, receipt, token, entry.id)
+          .catch((error) => {
+            receiptError = error;
+          });
     } catch (error) {
       flash(error.message);
-    } finally {
       setSaving(false);
+      return;
     }
+    // The entry exists now, so the form always closes or resets: leaving it
+    // open after a later failure would invite saving the payment twice.
+    setPrefill(null);
+    setPrefillReceipt(null);
+    if (again) setFormKey((key) => key + 1);
+    else setShow(false);
+    setSaving(false);
+    const saved =
+      payload.entry_type === "income"
+        ? "Money received saved"
+        : "Payment saved";
+    flash(
+      receiptError
+        ? `${saved}, but the receipt didn’t upload. Open the entry to add it.`
+        : saved,
+    );
+    refresh().catch((error) => flash(error.message));
   }
   function closeEntry() {
     setShow(false);
@@ -326,7 +421,7 @@ export default function LedgerPage({
           <span />
         </div>
         <div className="ledger-rows">
-          {filtered.map((entry) => (
+          {entries.map((entry) => (
             <EntryRow
               key={entry.id}
               entry={entry}
@@ -335,16 +430,31 @@ export default function LedgerPage({
               onDelete={isBuilder ? remove : null}
             />
           ))}
-          {loading ? (
+          {listLoading && !entries.length ? (
             <div className="empty-state">Loading entries…</div>
-          ) : !filtered.length ? (
+          ) : !entries.length ? (
             <div className="empty-state">
-              {entries.length
+              {filtering
                 ? "No entries match your search."
                 : "No entries yet. Tap Add entry to record your first payment."}
             </div>
           ) : null}
         </div>
+        {entries.length > 0 && entries.length < total && (
+          <div className="ledger-more">
+            <span>
+              Showing {entries.length} of {total}
+            </span>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={loadMore}
+              disabled={loadingMore || listLoading}
+            >
+              {loadingMore ? "Loading…" : "Load more"}
+            </button>
+          </div>
+        )}
       </div>
       {show && (
         <EntryModal

@@ -51,17 +51,16 @@ export default function ReportsPage({ embedded = false, site, siteId, token }) {
     const month = Number(selectedMonth.slice(5, 7));
     const lastDay = new Date(year, month, 0).getDate();
     api
-      .ledger(
+      .ledgerAll(
         siteId,
         {
           from_date: `${selectedMonth}-01`,
           to_date: `${selectedMonth}-${String(lastDay).padStart(2, "0")}`,
-          page_size: 100,
         },
         token,
       )
-      .then((result) => {
-        if (!cancelled) setMonthEntries(result.items);
+      .then((items) => {
+        if (!cancelled) setMonthEntries(items);
       })
       .catch(() => {
         if (!cancelled) setMonthEntries([]);

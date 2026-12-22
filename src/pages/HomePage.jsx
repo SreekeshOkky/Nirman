@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Building2, ChevronRight, MapPin, Plus } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { api } from "../lib/api";
+import { localDate } from "../lib/dates";
 import { formatMonth, money } from "../components/Shared";
 import SiteModal from "../components/SiteModal";
 import { updateItems } from "../lib/updates";
@@ -88,7 +89,7 @@ export default function HomePage({
   }
 
   const attention = isBuilder ? updateItems(updates) : [];
-  const thisMonth = new Date().toISOString().slice(0, 7);
+  const thisMonth = localDate().slice(0, 7);
   const month = overview.monthly.find((row) => row.month === thisMonth) || {
     income: 0,
     expenses: 0,

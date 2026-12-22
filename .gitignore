@@ -9,3 +9,9 @@ __pycache__/
 .pytest_cache/
 supabase/.temp/
 .DS_Store
+.hallmark/
+marketing/
+# Real payment screenshots used for manual testing: never commit these.
+tests/*.jpeg
+tests/*.jpg
+tests/*.png

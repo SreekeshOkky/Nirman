@@ -1,5 +1,8 @@
+import csv
+import io
 import json
 import os
+import re
 
 os.environ.setdefault("SUPABASE_URL", "https://example.supabase.co")
 os.environ.setdefault("SUPABASE_ANON_KEY", "anon")
@@ -144,6 +147,7 @@ class _Query:
     def __init__(self, db, table):
         self.db, self.table = db, table
         self.filters, self.op, self.payload, self.single = [], "select", None, False
+        self.window = (0, 999)
 
     def select(self, columns="*", **_):
         self.db.selects.append((self.table, columns))
@@ -161,6 +165,21 @@ class _Query:
         self.filters.append(lambda row: str(row.get(key)) >= value)
         return self
 
+    def lte(self, key, value):
+        self.filters.append(lambda row: str(row.get(key)) <= value)
+        return self
+
+    def ilike(self, key, pattern):
+        # LIKE semantics: % is any text, _ any character, backslash escapes.
+        parts = re.findall(r"\\.|.", pattern)
+        regex = "".join({"%": ".*", "_": "."}.get(p) or re.escape(p[-1]) for p in parts)
+        self.filters.append(lambda row: re.fullmatch(regex, row.get(key) or "", re.I) is not None)
+        return self
+
+    def limit(self, count):
+        self.window = (0, count - 1)
+        return self
+
     def in_(self, key, values):
         self.filters.append(lambda row: row.get(key) in values)
         return self
@@ -172,7 +191,8 @@ class _Query:
     def order(self, *_, **__):
         return self
 
-    def range(self, *_):
+    def range(self, start, end):
+        self.window = (start, end)
         return self
 
     def or_(self, expr):
@@ -219,6 +239,10 @@ class _Query:
             self.db.tables[self.table] = [row for row in rows if row not in matched]
         if self.single:
             return _Resp(matched[0]) if matched else None
+        if self.op == "select":
+            # Like Supabase, never return more than 1000 rows at once.
+            start, end = self.window
+            matched = matched[start : min(end + 1, start + 1000)]
         return _Resp(matched)
 
 
@@ -586,3 +610,94 @@ def test_profile_cache_is_cleared_when_renaming(monkeypatch, signing_key):
     assert client.get("/api/me", headers=headers).json()["full_name"] == "Builder"
     assert client.patch("/api/me", headers=headers, json={"full_name": "Ravi Kumar"}).status_code == 200
     assert client.get("/api/me", headers=headers).json()["full_name"] == "Ravi Kumar"
+
+
+# --- Regressions -------------------------------------------------------------
+
+CATEGORY_ID = "00000000-0000-0000-0000-000000000001"
+
+
+def _many_entries(count):
+    return [
+        {"id": f"e-{i}", "site_id": "site-1", "entry_type": "expense", "amount": 10, "entry_date": "2026-10-19", "created_at": _recent(1), "created_by": "super-1", "category_id": CATEGORY_ID, "deleted_at": None, "attachments": []}
+        for i in range(count)
+    ]
+
+
+def test_totals_and_export_cover_more_than_one_page_of_rows(fake_db):
+    fake_db({"sites": [{**SITE, "budget": 25000}], "ledger_entries": _many_entries(2500)})
+    client = TestClient(app)
+
+    assert client.get("/api/overview").json()["totals"]["expenses"] == 25000
+    assert client.get("/api/sites/site-1/summary").json()["entry_count"] == 2500
+    assert client.get("/api/sites/site-1/reports/monthly").json()[0]["expenses"] == 25000
+    updates = client.get("/api/updates").json()
+    assert updates["over_budget"][0]["pct"] == 100
+    assert updates["new_entries"][0]["count"] == 2500
+    export = client.get("/api/sites/site-1/reports/export", params={"month": "2026-10"})
+    assert len(export.text.strip().splitlines()) == 2501
+
+
+def test_export_neutralises_formulas_in_every_text_column(fake_db):
+    entry = {**_many_entries(1)[0], "paid_to": "=1+1", "description": "@x", "notes": [{"content": "=HYPERLINK(1)"}], "categories": {"name": "+cat"}, "profiles": {"full_name": "-me"}, "attachments": [{"file_name": "=r.png"}]}
+    fake_db({"sites": [SITE], "ledger_entries": [entry]})
+    row = list(csv.DictReader(io.StringIO(TestClient(app).get("/api/sites/site-1/reports/export").text)))[0]
+
+    for column in ("Paid to / from", "Description", "Note", "Category", "Added by", "Receipt"):
+        assert row[column].startswith("'"), column
+
+
+def test_export_rejects_bad_month(fake_db):
+    fake_db({"sites": [SITE]})
+    for month in ("2026-13", "26-10", "2026-1", "0000-01"):
+        assert TestClient(app).get("/api/sites/site-1/reports/export", params={"month": month}).status_code == 422
+
+
+def test_edit_clears_optional_fields_but_not_required_ones(fake_db):
+    db = fake_db({"sites": [SITE], "ledger_entries": [{**_many_entries(1)[0], "payment_method": "UPI", "reference": "R1"}]})
+    response = TestClient(app).patch("/api/sites/site-1/ledger/e-0", json={"payment_method": None, "amount": None})
+
+    assert response.status_code == 200
+    entry = db.tables["ledger_entries"][0]
+    assert entry["payment_method"] is None
+    assert entry["amount"] == 10
+    assert entry["reference"] == "R1"  # not sent, so untouched
+
+
+def test_adding_a_disabled_category_brings_it_back(fake_db):
+    db = fake_db({"categories": [{"id": "c-1", "site_id": None, "created_by": "builder-1", "name": "Plumbing", "type": "expense", "is_active": False}]})
+    client = TestClient(app)
+
+    assert client.post("/api/categories", json={"name": "plumbing", "type": "expense"}).json()["id"] == "c-1"
+    assert db.tables["categories"][0]["is_active"] is True
+    assert client.post("/api/categories", json={"name": "Plumbing", "type": "expense"}).status_code == 409
+    # Wildcards are literal: this is a new name, not a match for "Plumbing".
+    assert client.post("/api/categories", json={"name": "Plumb%", "type": "expense"}).status_code == 201
+
+
+def test_ledger_search_matches_category_names(fake_db):
+    category = {"id": CATEGORY_ID, "site_id": None, "created_by": "builder-1", "name": "Labour", "is_active": True}
+    other = {**category, "id": "someone-elses", "created_by": "builder-2"}
+    db = fake_db({"sites": [SITE], "categories": [category, other]})
+
+    assert TestClient(app).get("/api/sites/site-1/ledger", params={"search": "labo"}).status_code == 200
+    assert db.or_filters[0].endswith(f",category_id.in.({CATEGORY_ID})")
+
+
+def test_invitations_follow_the_token_email_not_the_profile(monkeypatch, signing_key):
+    tampered = {**SUPERVISOR, "id": "builder-1", "email": "victim@example.com"}
+    _auth_db(monkeypatch, profiles=[tampered])
+    response = TestClient(app).get("/api/me", headers={"Authorization": f"Bearer {signing_key()}"})
+
+    assert response.json()["email"] == "b@example.com"
+
+
+def test_receipt_limits_and_storage_names(fake_db):
+    from api.routes import MAX_RECEIPT_BYTES, _storage_name
+
+    fake_db({"sites": [SITE]})
+    too_big = {"file": ("r.png", b"0" * (MAX_RECEIPT_BYTES + 1), "image/png")}
+    assert TestClient(app).post("/api/sites/site-1/attachments", files=too_big).status_code == 413
+    assert _storage_name("WhatsApp Image (1).jpeg") == "WhatsApp-Image-1-.jpeg"
+    assert "/" not in _storage_name("../../other-site/x.png")
+    assert _storage_name("രസീത്") == "receipt"

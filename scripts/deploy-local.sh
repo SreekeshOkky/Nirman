@@ -10,10 +10,21 @@
 #   6. Builds and starts the app with `docker compose up`.
 #
 # The app is served at http://localhost:8080.
+#
+# Safe to re-run: existing data is kept. Pass --reset to erase the local
+# database and start again.
 
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+
+RESET=""
+for arg in "$@"; do
+  case "$arg" in
+    --reset) RESET="yes" ;;
+    *) echo "Unknown argument: $arg (only --reset is supported)" >&2; exit 2 ;;
+  esac
+done
 
 echo "==> Checking prerequisites"
 ./scripts/check-prereqs.sh
@@ -26,7 +37,12 @@ else
 fi
 
 echo "==> Applying migrations"
-supabase db reset --yes --local
+if [[ -n "$RESET" ]]; then
+  echo "! --reset: erasing the local database"
+  supabase db reset --yes --local
+else
+  supabase migration up --local
+fi
 
 echo "==> Reading local Supabase keys"
 eval "$(supabase status -o env)"

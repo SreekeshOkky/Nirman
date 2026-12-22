@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { Camera, Check, ChevronDown, Paperclip, ScanLine } from "lucide-react";
 import Modal from "./Modal";
+import { localDate } from "../lib/dates";
 
 const PAYMENT_METHODS = ["Cash", "UPI", "Bank Transfer"];
 const DEFAULTS_KEY = "entry-form-defaults";
@@ -281,9 +282,7 @@ export default function EntryModal({
                 id="entry-date"
                 name="entry_date"
                 type="date"
-                defaultValue={
-                  e.entry_date || new Date().toISOString().slice(0, 10)
-                }
+                defaultValue={e.entry_date || localDate()}
                 required
               />
             </div>
@@ -295,7 +294,7 @@ export default function EntryModal({
                 <label className={`receipt-tile ${receipt ? "attached" : ""}`}>
                   <input
                     type="file"
-                    accept="image/jpeg,image/png,application/pdf"
+                    accept="image/*,application/pdf"
                     onChange={(event) =>
                       setReceipt(event.target.files?.[0] || null)
                     }

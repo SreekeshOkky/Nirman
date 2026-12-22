@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import Modal from "./Modal";
 import { api } from "../lib/api";
+import { prepareReceipt } from "../lib/receipt";
 import { formatDate, money } from "./Shared";
 
 function Detail({ label, children, full }) {
@@ -64,7 +65,12 @@ export default function EntryDetailModal({
     setUploading(true);
     setUploadError("");
     try {
-      await api.uploadAttachment(siteId, file, token, entryId);
+      await api.uploadAttachment(
+        siteId,
+        await prepareReceipt(file),
+        token,
+        entryId,
+      );
       setEntry(await api.ledgerEntry(siteId, entryId, token));
       onReceiptAdded?.();
     } catch (reason) {
@@ -164,7 +170,7 @@ export default function EntryDetailModal({
             <label className="receipt-tile">
               <input
                 type="file"
-                accept="image/jpeg,image/png,application/pdf"
+                accept="image/*,application/pdf"
                 onChange={addReceipt}
                 disabled={uploading}
               />

@@ -427,7 +427,7 @@ GET /api/sites/{site_id}/reports/export
 POST /api/sites/{site_id}/attachments
 ```
 
-Receipts accept JPG, PNG, and PDF files up to 10MB. Files are stored privately and returned with a one-hour signed URL.
+Receipts accept JPG, PNG, and PDF files up to 4 MB (Vercel refuses larger requests). The app converts other image formats and shrinks large photos to JPEG before uploading. Files are stored privately and returned with a one-hour signed URL.
 
 ### Builder-only audit history
 
@@ -472,6 +472,12 @@ SUPABASE_URL=https://example.supabase.co \
 SUPABASE_ANON_KEY=anon \
 SUPABASE_SECRET_KEY=secret \
 .venv/bin/pytest -q
+```
+
+Run the frontend unit tests:
+
+```bash
+npm run test:unit
 ```
 
 Run the frontend production build:

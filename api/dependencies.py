@@ -79,6 +79,26 @@ def maybe_one(query) -> dict | None:
     return response.data if response else None
 
 
+# Supabase returns at most this many rows per request (max_rows in
+# supabase/config.toml, and the hosted default).
+PAGE_ROWS = 1000
+
+
+def fetch_all(build_query) -> list[dict]:
+    """Every row of a query, however many there are.
+
+    A single request is silently cut off at PAGE_ROWS, which would make totals
+    wrong. `build_query` must return a fresh query each time (supabase-py's
+    range() appends to the query it is called on) with a stable order.
+    """
+    rows: list[dict] = []
+    while True:
+        page = build_query().range(len(rows), len(rows) + PAGE_ROWS - 1).execute().data or []
+        rows.extend(page)
+        if len(page) < PAGE_ROWS:
+            return rows
+
+
 # Profiles change rarely (name edits go through forget_profile), so each warm
 # API instance keeps them briefly instead of reading them on every request.
 PROFILE_TTL = 60
@@ -131,7 +151,9 @@ def get_current_user(authorization: Annotated[str | None, Header()] = None) -> C
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Profile is not configured")
     return CurrentUser(
         id=profile["id"],
-        email=profile.get("email") or token_email,
+        # The signed token is the authority on who this is; invitations are
+        # matched against this address.
+        email=token_email or profile.get("email") or "",
         role=profile["role"],
         full_name=profile.get("full_name") or "",
     )
